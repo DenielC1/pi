@@ -10,6 +10,8 @@
 
 export const DEFAULT_MAX_LINES = 2000;
 export const DEFAULT_MAX_BYTES = 50 * 1024; // 50KB
+/** Output limit of `structuredContent`, which programmatic callers such as codemode scripts receive (#11699). */
+export const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024; // 1MB
 export const GREP_MAX_LINE_LENGTH = 500; // Max chars per grep match line
 
 export interface TruncationResult {
