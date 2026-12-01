@@ -21,10 +21,10 @@ import {
 	normalizeToLF,
 } from "../src/core/tools/edit-diff.ts";
 import { createFindToolDefinition, type FindOperations } from "../src/core/tools/find.ts";
-import { createGrepToolDefinition } from "../src/core/tools/grep.ts";
+import { createGrepToolDefinition, type GrepToolOutput } from "../src/core/tools/grep.ts";
 import { createLsToolDefinition } from "../src/core/tools/ls.ts";
 import { createReadToolDefinition } from "../src/core/tools/read.ts";
-import { truncateHead } from "../src/core/tools/truncate.ts";
+import { STRUCTURED_OUTPUT_MAX_BYTES, truncateHead } from "../src/core/tools/truncate.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
 import {
 	createEditTool,
@@ -984,14 +984,91 @@ describe("Coding Agent Tools", () => {
 			expect(result.details?.truncation?.truncated).toBe(true);
 
 			// Scripts get every match, at full length.
-			const output = result.structuredContent as {
-				matches: { path: string; line: number; text: string }[];
-				truncated: boolean;
-			};
+			const output = result.structuredContent as GrepToolOutput;
 			expect(output.truncated).toBe(false);
 			expect(output.matches).toHaveLength(1001);
-			expect(output.matches[0]).toEqual({ path: "many-matches.txt", line: 1, text: longLine });
+			expect(output.matches[0]).toEqual({ path: "many-matches.txt", line: 1, text: longLine, context: false });
 		});
+
+		// #11699
+		it("should return empty structured content when nothing matches", async () => {
+			const testFile = join(testDir, "no-matches.txt");
+			writeFileSync(testFile, "nothing here");
+
+			const result = await grepTool.execute("test-call-11699-none", { pattern: "absent", path: testFile });
+
+			expect(getTextOutput(result)).toBe("No matches found");
+			expect(result.structuredContent).toEqual({ matches: [], truncated: false });
+		});
+
+		// #11699
+		it("should mark context lines in structured content", async () => {
+			const testFile = join(testDir, "structured-context.txt");
+			writeFileSync(testFile, "before\nmatch one\nafter");
+
+			const result = await grepTool.execute("test-call-11699-context", {
+				pattern: "match",
+				path: testFile,
+				context: 1,
+			});
+
+			expect(getTextOutput(result)).toBe(
+				"structured-context.txt-1- before\nstructured-context.txt:2: match one\nstructured-context.txt-3- after",
+			);
+			expect(result.structuredContent).toEqual({
+				matches: [
+					{ path: "structured-context.txt", line: 1, text: "before", context: true },
+					{ path: "structured-context.txt", line: 2, text: "match one", context: false },
+					{ path: "structured-context.txt", line: 3, text: "after", context: true },
+				],
+				truncated: false,
+			});
+		});
+
+		// #11699
+		it("should report the match limit as truncated in structured content", async () => {
+			const testFile = join(testDir, "structured-limit.txt");
+			writeFileSync(testFile, "match a\nmatch b\nother\nmatch c\nmatch d");
+
+			const result = await grepTool.execute("test-call-11699-limit", {
+				pattern: "match",
+				path: testFile,
+				context: 1,
+				limit: 2,
+			});
+
+			expect(result.details?.matchLimitReached).toBe(2);
+			// The two allowed matches plus the trailing context of the last one.
+			expect(result.structuredContent).toEqual({
+				matches: [
+					{ path: "structured-limit.txt", line: 1, text: "match a", context: false },
+					{ path: "structured-limit.txt", line: 2, text: "match b", context: false },
+					{ path: "structured-limit.txt", line: 3, text: "other", context: true },
+				],
+				truncated: true,
+			});
+		});
+
+		// #11699
+		it("should cap structured content at STRUCTURED_OUTPUT_MAX_BYTES", async () => {
+			const testFile = join(testDir, "structured-cap.txt");
+			// Three lines of 0.4 MiB each: the first two fit under the 1 MiB cap, the third does not.
+			const lineLength = Math.floor(STRUCTURED_OUTPUT_MAX_BYTES * 0.4);
+			const lines = ["a", "b", "c"].map((id) => `match ${id} ${"z".repeat(lineLength)}`);
+			writeFileSync(testFile, lines.join("\n"));
+
+			const result = await grepTool.execute("test-call-11699-cap", { pattern: "match", path: testFile });
+
+			const output = result.structuredContent as GrepToolOutput;
+			expect(output.truncated).toBe(true);
+			expect(output.matches.map((match) => match.text)).toEqual(lines.slice(0, 2));
+			const storedBytes = output.matches.reduce(
+				(total, match) => total + Buffer.byteLength(match.path) + Buffer.byteLength(match.text),
+				0,
+			);
+			expect(storedBytes).toBeLessThanOrEqual(STRUCTURED_OUTPUT_MAX_BYTES);
+		});
+
 		it("should include filename when searching a single file", async () => {
 			const testFile = join(testDir, "example.txt");
 			writeFileSync(testFile, "first line\nmatch line\nlast line");
