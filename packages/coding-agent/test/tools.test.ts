@@ -967,6 +967,31 @@ describe("Coding Agent Tools", () => {
 	});
 
 	describe("grep tool", () => {
+		// #11699: codemode scripts get every match, untruncated, through structuredContent.
+		it("should return full matches in structured content", async () => {
+			const testFile = join(testDir, "many-matches.txt");
+			const longLine = `match ${"x".repeat(600)}`; // longer than the 500-char line cut
+			const lines = Array.from({ length: 1000 }, (_, i) => `match ${i} ${"y".repeat(100)}`);
+			writeFileSync(testFile, [longLine, ...lines].join("\n"));
+
+			const result = await grepTool.execute("test-call-11699", {
+				pattern: "match",
+				path: testFile,
+				limit: 2000,
+			});
+
+			// The model still sees truncated output (over 50KB).
+			expect(result.details?.truncation?.truncated).toBe(true);
+
+			// Scripts get every match, at full length.
+			const output = result.structuredContent as {
+				matches: { path: string; line: number; text: string }[];
+				truncated: boolean;
+			};
+			expect(output.truncated).toBe(false);
+			expect(output.matches).toHaveLength(1001);
+			expect(output.matches[0]).toEqual({ path: "many-matches.txt", line: 1, text: longLine });
+		});
 		it("should include filename when searching a single file", async () => {
 			const testFile = join(testDir, "example.txt");
 			writeFileSync(testFile, "first line\nmatch line\nlast line");
