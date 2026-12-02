@@ -20,11 +20,11 @@ import {
 	computeEditsDiff,
 	normalizeToLF,
 } from "../src/core/tools/edit-diff.ts";
-import { createFindToolDefinition, type FindOperations } from "../src/core/tools/find.ts";
+import { createFindToolDefinition, type FindOperations, type FindToolOutput } from "../src/core/tools/find.ts";
 import { createGrepToolDefinition } from "../src/core/tools/grep.ts";
-import { createLsToolDefinition } from "../src/core/tools/ls.ts";
+import { createLsToolDefinition, type LsOperations, type LsToolOutput } from "../src/core/tools/ls.ts";
 import { createReadToolDefinition } from "../src/core/tools/read.ts";
-import { truncateHead } from "../src/core/tools/truncate.ts";
+import { STRUCTURED_OUTPUT_MAX_BYTES, truncateHead } from "../src/core/tools/truncate.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
 import {
 	createEditTool,
@@ -1431,6 +1431,103 @@ describe("Coding Agent Tools", () => {
 			expect(over.details).toEqual({ resultLimitReached: 1 });
 			expect(requestedLimits).toEqual([3, 2]);
 		});
+
+		// #11699: codemode scripts get every path within the limit through structuredContent.
+		it("should return all paths in structured content past the byte cap", async () => {
+			// 300 names of 200 bytes join to about 60KB, past the model's 50KB cut.
+			const names = Array.from({ length: 300 }, (_, i) => `${String(i).padStart(3, "0")}${"x".repeat(193)}.txt`);
+			for (const name of names) writeFileSync(join(testDir, name), "");
+
+			const result = await findTool.execute("test-call-find-structured", { pattern: "*.txt", path: testDir });
+
+			expect(result.details?.truncation?.truncated).toBe(true);
+			const output = result.structuredContent as FindToolOutput;
+			expect(output.truncated).toBe(false);
+			expect([...output.paths].sort()).toEqual(names);
+		});
+
+		// #11699
+		it("should return empty structured content when nothing matches", async () => {
+			const result = await findTool.execute("test-call-find-structured-none", { pattern: "*.none", path: testDir });
+
+			expect(getTextOutput(result)).toBe("No files found matching pattern");
+			expect(result.structuredContent).toEqual({ paths: [], truncated: false });
+		});
+
+		// #11699
+		it("should report the result limit as truncated in structured content", async () => {
+			for (const name of ["a.txt", "b.txt", "c.txt"]) writeFileSync(join(testDir, name), name);
+
+			const exact = await findTool.execute("test-call-find-structured-exact", {
+				pattern: "*.txt",
+				path: testDir,
+				limit: 3,
+			});
+			const exactOutput = exact.structuredContent as FindToolOutput;
+			expect([...exactOutput.paths].sort()).toEqual(["a.txt", "b.txt", "c.txt"]);
+			expect(exactOutput.truncated).toBe(false);
+
+			const over = await findTool.execute("test-call-find-structured-over", {
+				pattern: "*.txt",
+				path: testDir,
+				limit: 2,
+			});
+			const overOutput = over.structuredContent as FindToolOutput;
+			expect(overOutput.paths).toHaveLength(2);
+			expect(overOutput.truncated).toBe(true);
+		});
+
+		// #11699
+		it("should cap fd results in structured content at STRUCTURED_OUTPUT_MAX_BYTES", async () => {
+			// Equal lengths make the number of kept paths independent of fd's order.
+			const nameLength = 200;
+			const count = Math.ceil(STRUCTURED_OUTPUT_MAX_BYTES / nameLength) + 10;
+			const names = Array.from(
+				{ length: count },
+				(_, i) => `${String(i).padStart(5, "0")}${"x".repeat(nameLength - 9)}.txt`,
+			);
+			for (const name of names) writeFileSync(join(testDir, name), "");
+
+			const result = await findTool.execute("test-call-find-structured-cap", {
+				pattern: "*.txt",
+				path: testDir,
+				limit: count,
+			});
+
+			expect(result.details?.resultLimitReached).toBeUndefined();
+			const output = result.structuredContent as FindToolOutput;
+			expect(output.truncated).toBe(true);
+			expect(output.paths).toHaveLength(Math.floor(STRUCTURED_OUTPUT_MAX_BYTES / nameLength));
+			const nameSet = new Set(names);
+			expect(output.paths.every((foundPath) => nameSet.has(foundPath))).toBe(true);
+		}, 60_000);
+
+		// #11699
+		it("should return structured content from custom glob operations", async () => {
+			// Three paths of 0.4 MiB each: the first two fit under the 1 MiB cap, the third does not.
+			const pathLength = Math.floor(STRUCTURED_OUTPUT_MAX_BYTES * 0.4);
+			const results = ["a", "b", "c"].map((id) => `${id}${"z".repeat(pathLength)}`);
+			const operations: FindOperations = { exists: () => true, glob: () => results };
+			const tool = createFindToolDefinition(testDir, { operations });
+
+			const capped = await tool.execute(
+				"test-call-find-structured-custom-cap",
+				{ pattern: "*" },
+				undefined,
+				undefined,
+				fakeCtx(testDir),
+			);
+			expect(capped.structuredContent).toEqual({ paths: results.slice(0, 2), truncated: true });
+
+			const limited = await tool.execute(
+				"test-call-find-structured-custom-limit",
+				{ pattern: "*", limit: 1 },
+				undefined,
+				undefined,
+				fakeCtx(testDir),
+			);
+			expect(limited.structuredContent).toEqual({ paths: results.slice(0, 1), truncated: true });
+		});
 	});
 
 	describe("ls tool", () => {
@@ -1461,6 +1558,58 @@ describe("Coding Agent Tools", () => {
 			const result = await lsTool.execute("test-call-ls-exact-limit", { path: testDir, limit: 3 });
 			expect(getTextOutput(result)).toBe("a.txt\nb.txt\nc.txt");
 			expect(result.details).toBeUndefined();
+		});
+
+		// #11699: codemode scripts get every entry within the limit through structuredContent.
+		it("should return all entries in structured content past the byte cap", async () => {
+			// 300 names of 200 bytes join to about 60KB, past the model's 50KB cut.
+			const names = Array.from({ length: 300 }, (_, i) => `${String(i).padStart(3, "0")}${"x".repeat(193)}.txt`);
+			for (const name of names) writeFileSync(join(testDir, name), "");
+			mkdirSync(join(testDir, "zdir"));
+
+			const result = await lsTool.execute("test-call-ls-structured", { path: testDir });
+
+			expect(result.details?.truncation?.truncated).toBe(true);
+			expect(result.structuredContent).toEqual({ entries: [...names, "zdir/"], truncated: false });
+		});
+
+		// #11699
+		it("should return empty structured content for an empty directory", async () => {
+			const result = await lsTool.execute("test-call-ls-structured-empty", { path: testDir });
+
+			expect(getTextOutput(result)).toBe("(empty directory)");
+			expect(result.structuredContent).toEqual({ entries: [], truncated: false });
+		});
+
+		// #11699
+		it("should report the entry limit as truncated in structured content", async () => {
+			for (const name of ["a.txt", "b.txt", "c.txt"]) writeFileSync(join(testDir, name), name);
+
+			const exact = await lsTool.execute("test-call-ls-structured-exact", { path: testDir, limit: 3 });
+			expect(exact.structuredContent).toEqual({ entries: ["a.txt", "b.txt", "c.txt"], truncated: false });
+
+			const over = await lsTool.execute("test-call-ls-structured-over", { path: testDir, limit: 2 });
+			expect(over.structuredContent).toEqual({ entries: ["a.txt", "b.txt"], truncated: true });
+		});
+
+		// #11699
+		it("should cap structured content at STRUCTURED_OUTPUT_MAX_BYTES", async () => {
+			// Three file names of 0.4 MiB each: the first two fit under the 1 MiB cap, the third does not.
+			const nameLength = Math.floor(STRUCTURED_OUTPUT_MAX_BYTES * 0.4);
+			const names = ["a", "b", "c"].map((id) => `${id}${"z".repeat(nameLength)}`);
+			const operations: LsOperations = {
+				exists: () => true,
+				// Only the listed path is a directory; its entries are files.
+				stat: (absolutePath) => ({ isDirectory: () => absolutePath === testDir }),
+				readdir: () => [...names],
+			};
+			const tool = createLsToolDefinition(testDir, { operations });
+
+			const result = await tool.execute("test-call-ls-structured-cap", {}, undefined, undefined, fakeCtx(testDir));
+
+			const output = result.structuredContent as LsToolOutput;
+			expect(output.truncated).toBe(true);
+			expect(output.entries).toEqual(names.slice(0, 2));
 		});
 	});
 });

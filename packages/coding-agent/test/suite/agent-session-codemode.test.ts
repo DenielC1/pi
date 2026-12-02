@@ -1,4 +1,4 @@
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
@@ -685,6 +685,28 @@ describe("codemode options and store", () => {
 			"==> text 1/2 <==\nhello\n==> text 2/2 <==\nRead image file [image/png]\n<saved>\n<image>",
 		);
 		expect(result.content.at(-1)).toEqual({ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" });
+	});
+
+	// #11699
+	it("resolves ls and find calls to structured results", async () => {
+		const harness = await createHarness({
+			initialActiveToolNames: ["codemode", "ls", "find"],
+			extensionFactories: [createCodemodeExtension()],
+		});
+		harnesses.push(harness);
+		const project = join(harness.tempDir, "project");
+		mkdirSync(join(project, "src"), { recursive: true });
+		writeFileSync(join(project, "src", "a.ts"), "");
+		writeFileSync(join(project, "notes.txt"), "");
+		const result = await run(
+			harness,
+			'const listing = await tools.ls({ path: "project" });\nconst found = await tools.find({ pattern: "*.ts", path: "project" });\ntext(JSON.stringify([listing, found]));',
+		);
+		expect(result.isError).toBe(false);
+		expect(JSON.parse(resultText(result))).toEqual([
+			{ entries: ["notes.txt", "src/"], truncated: false },
+			{ paths: ["src/a.ts"], truncated: false },
+		]);
 	});
 
 	it("persists store() writes as custom entries for later calls", async () => {
