@@ -304,6 +304,78 @@ describe("Coding Agent Tools", () => {
 			expect(output).toContain("definitely not a png");
 			expect(result.content.some((c: any) => c.type === "image")).toBe(false);
 		});
+
+		// #11699: codemode scripts get the selected lines without the 2000-line/50KB cut or a notice, up to 1MB.
+		describe("structured content for scripts", () => {
+			const streamed = createReadToolDefinition(process.cwd());
+			const buffered = createReadToolDefinition(process.cwd(), {
+				operations: { readFile: async (path) => readFileSync(path), access: async () => {} },
+			});
+
+			/** structuredContent from the default streaming path and from the whole-file path, which must agree. */
+			async function readForScripts(
+				path: string,
+				params: { offset?: number; limit?: number } = {},
+			): Promise<unknown[]> {
+				const results = [];
+				for (const tool of [streamed, buffered]) {
+					const result = await tool.execute("call", { path, ...params }, undefined, undefined, undefined as never);
+					results.push(result.structuredContent);
+				}
+				return results;
+			}
+
+			it("returns every line past the line limit, without a notice", async () => {
+				const testFile = join(testDir, "many-lines.txt");
+				const text = Array.from({ length: 2500 }, (_, i) => `Line ${i + 1}`).join("\n");
+				writeFileSync(testFile, text);
+
+				expect(await readForScripts(testFile)).toEqual([text, text]);
+			});
+
+			it("returns every line past the 50KB limit, without a notice", async () => {
+				const testFile = join(testDir, "many-bytes.txt");
+				const text = Array.from({ length: 500 }, (_, i) => `Line ${i + 1}: ${"x".repeat(200)}`).join("\n");
+				writeFileSync(testFile, text);
+
+				expect(await readForScripts(testFile)).toEqual([text, text]);
+			});
+
+			it("returns the lines offset and limit select, without a notice", async () => {
+				const testFile = join(testDir, "range.txt");
+				const lines = Array.from({ length: 100 }, (_, i) => `Line ${i + 1}`);
+				writeFileSync(testFile, lines.join("\n"));
+				const selected = lines.slice(40, 60).join("\n");
+
+				expect(await readForScripts(testFile, { offset: 41, limit: 20 })).toEqual([selected, selected]);
+			});
+
+			it("returns a first line over 50KB in full", async () => {
+				const testFile = join(testDir, "long-first-line.txt");
+				const text = `${"z".repeat(60 * 1024)}\nsecond`;
+				writeFileSync(testFile, text);
+
+				expect(await readForScripts(testFile)).toEqual([text, text]);
+			});
+
+			it("keeps the leading lines that fit in 1MB", async () => {
+				const testFile = join(testDir, "over-1mb.txt");
+				// 99 bytes per line plus a newline: 10485 lines take 1,048,499 bytes, 10486 would take 1,048,599.
+				const lines = Array.from({ length: 20000 }, (_, i) => `${String(i).padStart(5, "0")}${"x".repeat(94)}`);
+				writeFileSync(testFile, lines.join("\n"));
+				const kept = lines.slice(0, 10485).join("\n");
+				expect(Buffer.byteLength(kept)).toBeLessThanOrEqual(STRUCTURED_OUTPUT_MAX_BYTES);
+
+				expect(await readForScripts(testFile)).toEqual([kept, kept]);
+			});
+
+			it("returns an empty string when the first line is over 1MB", async () => {
+				const testFile = join(testDir, "over-1mb-first-line.txt");
+				writeFileSync(testFile, `${"z".repeat(STRUCTURED_OUTPUT_MAX_BYTES + 1)}\nsecond`);
+
+				expect(await readForScripts(testFile)).toEqual(["", ""]);
+			});
+		});
 	});
 
 	describe("write tool", () => {

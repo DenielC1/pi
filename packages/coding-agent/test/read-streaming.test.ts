@@ -7,7 +7,13 @@ import { pathToFileURL } from "url";
 import type * as util from "util";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReadToolDefinition, type ReadOperations } from "../src/core/tools/read.ts";
-import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "../src/core/tools/truncate.ts";
+import {
+	DEFAULT_MAX_BYTES,
+	formatSize,
+	STRUCTURED_OUTPUT_MAX_BYTES,
+	type TruncationResult,
+	truncateHead,
+} from "../src/core/tools/truncate.ts";
 
 // Runs when the read tool decodes a chunk: the file is open and partly read, so a test can change it mid-read.
 const decodeHook = vi.hoisted(() => ({ run: undefined as (() => void) | undefined }));
@@ -33,13 +39,14 @@ vi.mock("fs/promises", async (importOriginal) => {
 	return { ...actual, open };
 });
 
-// The read tool's text path before it streamed (#9654), kept as the reference the new path must match.
+// The read tool's text path before it streamed (#9654), kept as the reference the new path must match, and
+// the text scripts get: the selected lines up to 1MB, without a notice (#11699).
 function referenceRead(
 	textContent: string,
 	path: string,
 	offset: number | undefined,
 	limit: number | undefined,
-): { text: string; details: { truncation: TruncationResult } | undefined } {
+): { text: string; details: { truncation: TruncationResult } | undefined; structured: string } {
 	const allLines = textContent.split("\n");
 	const totalFileLines = allLines.length;
 	const startLine = offset ? Math.max(0, offset - 1) : 0;
@@ -57,6 +64,10 @@ function referenceRead(
 		selectedContent = allLines.slice(startLine).join("\n");
 	}
 	const truncation = truncateHead(selectedContent);
+	const structured = truncateHead(selectedContent, {
+		maxLines: Number.MAX_SAFE_INTEGER,
+		maxBytes: STRUCTURED_OUTPUT_MAX_BYTES,
+	}).content;
 	let outputText: string;
 	let details: { truncation: TruncationResult } | undefined;
 	if (truncation.firstLineExceedsLimit) {
@@ -80,10 +91,10 @@ function referenceRead(
 	} else {
 		outputText = truncation.content;
 	}
-	return { text: outputText, details };
+	return { text: outputText, details, structured };
 }
 
-type ReadOutcome = { text: string; details: unknown } | { error: string };
+type ReadOutcome = { text: string; details: unknown; structured: unknown } | { error: string };
 
 const FILE_PATH = join(tmpdir(), "pi-read-streaming-test-missing", "file.txt");
 
@@ -96,11 +107,11 @@ function referenceOutcome(text: string, offset: number | undefined, limit: numbe
 }
 
 async function outcome(
-	run: () => Promise<{ content: { type: string; text?: string }[]; details: unknown }>,
+	run: () => Promise<{ content: { type: string; text?: string }[]; details: unknown; structuredContent?: unknown }>,
 ): Promise<ReadOutcome> {
 	try {
 		const result = await run();
-		return { text: result.content[0].text ?? "", details: result.details };
+		return { text: result.content[0].text ?? "", details: result.details, structured: result.structuredContent };
 	} catch (error) {
 		return { error: (error as Error).message };
 	}
@@ -154,6 +165,18 @@ const TEXT_CASES: Record<string, string> = {
 	"multi-byte characters over 50KB": lines(700, (i) => `${i} ${"€😀".repeat(13)}`),
 };
 
+const ONE_MB_OF_LINES = `${lines(1024, () => "y".repeat(1023))}y`;
+
+// Inputs around the 1MB cap of the text scripts get (#11699), too large for 1-byte chunks.
+const LARGE_TEXT_CASES: Record<string, string> = {
+	"over 1MB of lines": lines(12000, (i) => `${i} ${"q".repeat(96)}`),
+	"first line over 1MB": `${"é".repeat(STRUCTURED_OUTPUT_MAX_BYTES / 2 + 1)}\nsecond`,
+	"line over 1MB after short lines": `a\nb\n${"z".repeat(STRUCTURED_OUTPUT_MAX_BYTES + 1024)}\nc`,
+	"exactly 1MB and a trailing newline": `${ONE_MB_OF_LINES}\n`,
+	"exactly 1MB, an empty line and more": `${ONE_MB_OF_LINES}\n\nmore`,
+	"multi-byte characters over 1MB": lines(14000, (i) => `${i} ${"€😀".repeat(13)}`),
+};
+
 describe("read tool streaming", () => {
 	const tempDir = mkdtempSync(join(tmpdir(), "pi-read-streaming-"));
 	afterAll(() => rmSync(tempDir, { recursive: true, force: true }));
@@ -166,6 +189,21 @@ describe("read tool streaming", () => {
 				for (const limit of [undefined, 0, 1, total]) {
 					const expected = referenceOutcome(text, offset, limit);
 					for (const chunkSize of [1, 4096]) {
+						const label = `${name}, offset ${offset}, limit ${limit}, chunks of ${chunkSize}`;
+						expect(await readWith(streamingOps(bytes, chunkSize), offset, limit), label).toEqual(expected);
+					}
+				}
+			}
+		}
+	});
+
+	it("gives the same output as the whole-file algorithm around the 1MB script cap", async () => {
+		for (const [name, text] of Object.entries(LARGE_TEXT_CASES)) {
+			const bytes = Buffer.from(text, "utf-8");
+			for (const offset of [undefined, 2, 3]) {
+				for (const limit of [undefined, 1]) {
+					const expected = referenceOutcome(text, offset, limit);
+					for (const chunkSize of [4096, 64 * 1024]) {
 						const label = `${name}, offset ${offset}, limit ${limit}, chunks of ${chunkSize}`;
 						expect(await readWith(streamingOps(bytes, chunkSize), offset, limit), label).toEqual(expected);
 					}
@@ -309,16 +347,44 @@ describe("read tool streaming", () => {
 			const operations = { readFile: async () => Buffer.alloc(0), access: async () => {}, createReadStream };
 			const tool = createReadToolDefinition(process.cwd(), { operations });
 			const result = await tool.execute("call", { path: "big.log" });
-			process.stdout.write(result.content[0].text);
+			process.stdout.write(JSON.stringify([result.content[0].text, result.structuredContent]));
 		`;
 		const output = execFileSync(
 			process.execPath,
 			["--max-old-space-size=64", "--import", sourceResolverUrl, "--input-type=module", "--eval", script],
 			{ encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
 		);
-		expect(output).toBe(
+		expect(JSON.parse(output)).toEqual([
 			`[Line 1 is 200.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' big.log | head -c ${DEFAULT_MAX_BYTES}]`,
+			"",
+		]);
+	});
+
+	// #11699
+	it("reads 4 million empty lines with a 32 MB heap", () => {
+		// A child process, so a regression that keeps one string per stored line (about a million for 1MB of
+		// script text) runs out of memory instead of passing.
+		const sourceResolverUrl = pathToFileURL(resolve(__dirname, "../src/experimental/source-resolver.ts")).href;
+		const readToolUrl = pathToFileURL(resolve(__dirname, "../src/core/tools/read.ts")).href;
+		const script = `
+			import { createReadToolDefinition } from ${JSON.stringify(readToolUrl)};
+			const chunk = Buffer.alloc(64 * 1024, "\\n");
+			async function* createReadStream() { for (let i = 0; i < 61; i++) yield chunk; }
+			const operations = { readFile: async () => Buffer.alloc(0), access: async () => {}, createReadStream };
+			const tool = createReadToolDefinition(process.cwd(), { operations });
+			const result = await tool.execute("call", { path: "lines.log" });
+			process.stdout.write(JSON.stringify([result.content[0].text, result.structuredContent]));
+		`;
+		const output = execFileSync(
+			process.execPath,
+			["--max-old-space-size=32", "--import", sourceResolverUrl, "--input-type=module", "--eval", script],
+			{ encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 },
 		);
+		const lineCount = 61 * 64 * 1024 + 1;
+		expect(JSON.parse(output)).toEqual([
+			`${"\n".repeat(1999)}\n\n[Showing lines 1-2000 of ${lineCount}. Use offset=2001 to continue.]`,
+			"\n".repeat(STRUCTURED_OUTPUT_MAX_BYTES),
+		]);
 	});
 
 	it("stops consuming the stream when aborted", async () => {
