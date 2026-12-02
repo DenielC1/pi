@@ -286,6 +286,19 @@ export function truncateLine(
 	return { text: `${sliceHead(line, maxChars)}... [truncated]`, wasTruncated: true };
 }
 
+/**
+ * Keeps the leading items whose combined UTF-8 size fits STRUCTURED_OUTPUT_MAX_BYTES, for `structuredContent`
+ * (#11699). `capped` is true when items were left out.
+ */
+export function capStructuredItems(items: string[]): { items: string[]; capped: boolean } {
+	let bytes = 0;
+	for (let i = 0; i < items.length; i++) {
+		bytes += Buffer.byteLength(items[i], "utf-8");
+		if (bytes > STRUCTURED_OUTPUT_MAX_BYTES) return { items: items.slice(0, i), capped: true };
+	}
+	return { items, capped: false };
+}
+
 /** Returns at most the first `maxUnits` UTF-16 code units of `text`, without splitting a surrogate pair. */
 export function sliceHead(text: string, maxUnits: number): string {
 	const end = Math.max(0, maxUnits);
