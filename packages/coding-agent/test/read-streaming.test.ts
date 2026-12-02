@@ -360,6 +360,33 @@ describe("read tool streaming", () => {
 		]);
 	});
 
+	// #11699
+	it("reads 4 million empty lines with a 32 MB heap", () => {
+		// A child process, so a regression that keeps one string per stored line (about a million for 1MB of
+		// script text) runs out of memory instead of passing.
+		const sourceResolverUrl = pathToFileURL(resolve(__dirname, "../src/experimental/source-resolver.ts")).href;
+		const readToolUrl = pathToFileURL(resolve(__dirname, "../src/core/tools/read.ts")).href;
+		const script = `
+			import { createReadToolDefinition } from ${JSON.stringify(readToolUrl)};
+			const chunk = Buffer.alloc(64 * 1024, "\\n");
+			async function* createReadStream() { for (let i = 0; i < 61; i++) yield chunk; }
+			const operations = { readFile: async () => Buffer.alloc(0), access: async () => {}, createReadStream };
+			const tool = createReadToolDefinition(process.cwd(), { operations });
+			const result = await tool.execute("call", { path: "lines.log" });
+			process.stdout.write(JSON.stringify([result.content[0].text, result.structuredContent]));
+		`;
+		const output = execFileSync(
+			process.execPath,
+			["--max-old-space-size=32", "--import", sourceResolverUrl, "--input-type=module", "--eval", script],
+			{ encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 },
+		);
+		const lineCount = 61 * 64 * 1024 + 1;
+		expect(JSON.parse(output)).toEqual([
+			`${"\n".repeat(1999)}\n\n[Showing lines 1-2000 of ${lineCount}. Use offset=2001 to continue.]`,
+			"\n".repeat(STRUCTURED_OUTPUT_MAX_BYTES),
+		]);
+	});
+
 	it("stops consuming the stream when aborted", async () => {
 		const controller = new AbortController();
 		let chunksRead = 0;
