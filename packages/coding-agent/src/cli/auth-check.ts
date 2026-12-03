@@ -4,6 +4,7 @@ import { ModelRuntime } from "../core/model-runtime.ts";
 import { InMemoryCodingAgentModelsStore } from "../core/models-store.ts";
 import type { Args } from "./args.ts";
 import { AuthCommandError, getAuthCredential, validateAuthCommandArgs } from "./auth-command.ts";
+import { registerBuiltInAuthProviders } from "./builtin-auth-providers.ts";
 
 export type AuthCheckStatus = "ready" | "not_ready" | "invalid";
 export type AuthCheckReason =
@@ -64,10 +65,12 @@ export async function getProviderCredential(
 }
 
 export async function createAuthCheckModelRuntime(credentials: CredentialStore): Promise<ModelRuntime> {
-	return ModelRuntime.create({
+	const modelRuntime = await ModelRuntime.create({
 		credentials,
 		modelsStore: new InMemoryCodingAgentModelsStore(),
 		allowModelNetwork: false,
 		refreshOnCreate: false,
 	});
+	registerBuiltInAuthProviders(modelRuntime);
+	return modelRuntime;
 }

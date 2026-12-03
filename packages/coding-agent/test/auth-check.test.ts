@@ -8,6 +8,7 @@ import { checkProviderAuth, createAuthCheckModelRuntime, getProviderCredential }
 import { parseAuthCommand } from "../src/cli/auth-command.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { LLAMA_PROVIDER_ID } from "../src/extensions/llama/provider.ts";
 
 const tempDir = join(tmpdir(), `pi-test-auth-check-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
@@ -167,5 +168,59 @@ describe("auth check command", () => {
 	test("creates an auth-check runtime without catalog storage", async () => {
 		const runtime = await createAuthCheckModelRuntime(AuthStorage.inMemory());
 		expect(runtime.getProvider("openai")).toBeDefined();
+	});
+
+	// #12096
+	test("reports a stored llama.cpp credential as ready", async () => {
+		const runtime = await createAuthCheckModelRuntime(
+			AuthStorage.inMemory({
+				[LLAMA_PROVIDER_ID]: { type: "api_key", key: "test-key", env: { LLAMA_BASE_URL: "http://127.0.0.1:9931" } },
+			}),
+		);
+
+		await expect(
+			checkProviderAuth(parseArgs(["--provider", LLAMA_PROVIDER_ID]), runtime, { refresh: true }),
+		).resolves.toEqual({
+			status: "ready",
+			provider: LLAMA_PROVIDER_ID,
+			authType: "api_key",
+		});
+	});
+
+	// #12096
+	test("reports llama.cpp as not configured without a credential or LLAMA_BASE_URL", async () => {
+		vi.stubEnv("LLAMA_BASE_URL", undefined);
+		const runtime = await createAuthCheckModelRuntime(AuthStorage.inMemory());
+
+		await expect(checkProviderAuth(parseArgs(["--provider", LLAMA_PROVIDER_ID]), runtime)).resolves.toEqual({
+			status: "not_ready",
+			provider: LLAMA_PROVIDER_ID,
+			reason: "credentials_not_configured",
+		});
+	});
+
+	// #12096
+	test("reads a stored llama.cpp credential with --no-refresh", async () => {
+		const authPath = join(tempDir, "auth.json");
+		writeFileSync(
+			authPath,
+			JSON.stringify({
+				[LLAMA_PROVIDER_ID]: { type: "api_key", key: "test-key", env: { LLAMA_BASE_URL: "http://127.0.0.1:9931" } },
+			}),
+			"utf-8",
+		);
+		const credentials = new ReadOnlyAuthStorage(authPath);
+		const runtime = await createAuthCheckModelRuntime(credentials);
+
+		await expect(
+			checkProviderAuth(parseArgs(["--provider", LLAMA_PROVIDER_ID]), runtime, { refresh: false }),
+		).resolves.toEqual({
+			status: "ready",
+			provider: LLAMA_PROVIDER_ID,
+			authType: "api_key",
+		});
+		await expect(getProviderCredential(LLAMA_PROVIDER_ID, runtime, credentials, { refresh: false })).resolves.toBe(
+			"test-key",
+		);
 	});
 });
