@@ -5,7 +5,7 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { pathExists, resolveToCwd } from "./path-utils.ts";
 import { lsRenderers } from "./renderers/ls.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
-import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+import { capStructuredItems, DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
 
 const lsSchema = Type.Object({
 	path: Type.Optional(Type.String({ description: "Directory to list (default: current directory)" })),
@@ -18,6 +18,17 @@ export const lsToolSystemPromptContribution = {
 } as const;
 
 export type LsToolInput = Static<typeof lsSchema>;
+
+/**
+ * Result for programmatic callers such as codemode scripts (#11699). Unlike the model-facing text,
+ * entries are limited only by the entry limit and STRUCTURED_OUTPUT_MAX_BYTES.
+ */
+const lsOutputSchema = Type.Object({
+	entries: Type.Array(Type.String({ description: "Entry name, with a '/' suffix for directories" })),
+	truncated: Type.Boolean({ description: "True when the entry limit or size cap left entries out" }),
+});
+
+export type LsToolOutput = Static<typeof lsOutputSchema>;
 
 const DEFAULT_LIMIT = 500;
 
@@ -61,6 +72,7 @@ export function createLsToolDefinition(
 		description: `List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to ${DEFAULT_LIMIT} entries or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`,
 		promptSnippet: lsToolSystemPromptContribution.snippet,
 		parameters: lsSchema,
+		outputSchema: lsOutputSchema,
 		async execute(
 			_toolCallId,
 			{ path, limit }: { path?: string; limit?: number },
@@ -132,7 +144,11 @@ export function createLsToolDefinition(
 						signal?.removeEventListener("abort", onAbort);
 
 						if (results.length === 0) {
-							resolve({ content: [{ type: "text", text: "(empty directory)" }], details: undefined });
+							resolve({
+								content: [{ type: "text", text: "(empty directory)" }],
+								details: undefined,
+								structuredContent: { entries: [], truncated: false },
+							});
 							return;
 						}
 
@@ -155,9 +171,15 @@ export function createLsToolDefinition(
 							output += `\n\n[${notices.join(". ")}]`;
 						}
 
+						// Scripts get the entries without the 50KB cut (#11699).
+						const structured = capStructuredItems(results);
 						resolve({
 							content: [{ type: "text", text: output }],
 							details: Object.keys(details).length > 0 ? details : undefined,
+							structuredContent: {
+								entries: structured.items,
+								truncated: structured.capped || entryLimitReached,
+							},
 						});
 					} catch (e: any) {
 						signal?.removeEventListener("abort", onAbort);

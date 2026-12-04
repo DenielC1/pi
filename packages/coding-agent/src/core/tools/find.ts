@@ -8,7 +8,14 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { pathExists, resolveToCwd } from "./path-utils.ts";
 import { findRenderers } from "./renderers/find.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
-import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+import {
+	capStructuredItems,
+	DEFAULT_MAX_BYTES,
+	formatSize,
+	STRUCTURED_OUTPUT_MAX_BYTES,
+	type TruncationResult,
+	truncateHead,
+} from "./truncate.ts";
 
 /** Relativize a find result against the search root and normalize it to posix separators. */
 export function relativizeFindResultPath(
@@ -38,6 +45,17 @@ export const findToolSystemPromptContribution = {
 } as const;
 
 export type FindToolInput = Static<typeof findSchema>;
+
+/**
+ * Result for programmatic callers such as codemode scripts (#11699). Unlike the model-facing text,
+ * paths are limited only by the result limit and STRUCTURED_OUTPUT_MAX_BYTES.
+ */
+const findOutputSchema = Type.Object({
+	paths: Type.Array(Type.String({ description: "Path relative to the search directory" })),
+	truncated: Type.Boolean({ description: "True when the result limit or size cap left paths out" }),
+});
+
+export type FindToolOutput = Static<typeof findOutputSchema>;
 
 const DEFAULT_LIMIT = 1000;
 
@@ -79,6 +97,7 @@ export function createFindToolDefinition(
 		description: `Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Output is truncated to ${DEFAULT_LIMIT} results or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`,
 		promptSnippet: findToolSystemPromptContribution.snippet,
 		parameters: findSchema,
+		outputSchema: findOutputSchema,
 		async execute(
 			_toolCallId,
 			{ pattern, path: searchDir, limit }: { pattern: string; path?: string; limit?: number },
@@ -138,6 +157,7 @@ export function createFindToolDefinition(
 									resolve({
 										content: [{ type: "text", text: "No files found matching pattern" }],
 										details: undefined,
+										structuredContent: { paths: [], truncated: false },
 									}),
 								);
 								return;
@@ -164,10 +184,16 @@ export function createFindToolDefinition(
 							if (notices.length > 0) {
 								resultOutput += `\n\n[${notices.join(". ")}]`;
 							}
+							// Scripts get the paths without the 50KB cut (#11699).
+							const structured = capStructuredItems(relativized);
 							settle(() =>
 								resolve({
 									content: [{ type: "text", text: resultOutput }],
 									details: Object.keys(details).length > 0 ? details : undefined,
+									structuredContent: {
+										paths: structured.items,
+										truncated: structured.capped || resultLimitReached,
+									},
 								}),
 							);
 							return;
@@ -254,9 +280,12 @@ export function createFindToolDefinition(
 						const child = spawn(fdPath, args, { stdio: ["ignore", "pipe", "pipe"] });
 						const rl = createInterface({ input: child.stdout });
 						let stderr = "";
-						// Results within the limit, stored only up to the first one past the byte cap:
-						// truncateHead drops the rest anyway, so they are counted but not kept.
+						// Results within the limit, stored only up to the first one past the structured output
+						// cap (#11699): neither scripts nor truncateHead's 50KB text use the rest, so they are
+						// counted but not kept.
 						const storedResults: string[] = [];
+						// Byte size of the stored results, without newlines, as capStructuredItems counts it.
+						let storedBytes = 0;
 						let resultCount = 0;
 						// Byte size of all results within the limit, each counted with a trailing newline.
 						let outputBytes = 0;
@@ -288,8 +317,12 @@ export function createFindToolDefinition(
 								return;
 							}
 							resultCount++;
-							if (outputBytes - 1 <= DEFAULT_MAX_BYTES) storedResults.push(result);
-							outputBytes += Buffer.byteLength(result, "utf-8") + 1;
+							const resultBytes = Buffer.byteLength(result, "utf-8");
+							if (storedBytes <= STRUCTURED_OUTPUT_MAX_BYTES) {
+								storedResults.push(result);
+								storedBytes += resultBytes;
+							}
+							outputBytes += resultBytes + 1;
 						});
 
 						child.on("error", (error) => {
@@ -313,13 +346,15 @@ export function createFindToolDefinition(
 									resolve({
 										content: [{ type: "text", text: "No files found matching pattern" }],
 										details: undefined,
+										structuredContent: { paths: [], truncated: false },
 									}),
 								);
 								return;
 							}
 
-							// Stored results extend past the byte cap when more exist, so truncateHead decides
-							// truncation as for the full output; only the totals need the unstored rest.
+							// Stored results extend past both caps when more exist, so truncateHead and
+							// capStructuredItems decide truncation as for the full output; only the totals
+							// need the unstored rest.
 							const truncation = {
 								...truncateHead(storedResults.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER }),
 								totalLines: resultCount,
@@ -341,10 +376,15 @@ export function createFindToolDefinition(
 							if (notices.length > 0) {
 								resultOutput += `\n\n[${notices.join(". ")}]`;
 							}
+							const structured = capStructuredItems(storedResults);
 							settle(() =>
 								resolve({
 									content: [{ type: "text", text: resultOutput }],
 									details: Object.keys(details).length > 0 ? details : undefined,
+									structuredContent: {
+										paths: structured.items,
+										truncated: structured.capped || resultLimitReached,
+									},
 								}),
 							);
 						});

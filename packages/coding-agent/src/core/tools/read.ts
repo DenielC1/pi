@@ -9,7 +9,14 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { resolveReadPathAsync } from "./path-utils.ts";
 import { readRenderers } from "./renderers/read.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	formatSize,
+	STRUCTURED_OUTPUT_MAX_BYTES,
+	type TruncationResult,
+	truncateHead,
+} from "./truncate.ts";
 
 const readSchema = Type.Object({
 	path: Type.String({ description: "Path to the file to read (relative or absolute)" }),
@@ -25,10 +32,10 @@ export const readToolSystemPromptContribution = {
 export type ReadToolInput = Static<typeof readSchema>;
 
 /**
- * Result for programmatic callers such as codemode scripts: the text for text files, and an image
- * block for images that codemode's `image()` accepts. `note` is the text that goes with the image,
- * such as resize hints. Property descriptions are left out so the type stays on one line in tool
- * descriptions.
+ * Result for programmatic callers such as codemode scripts: the text for text files, without the model's
+ * line limit and notices and up to STRUCTURED_OUTPUT_MAX_BYTES (#11699), and an image block for images
+ * that codemode's `image()` accepts. `note` is the text that goes with the image, such as resize hints.
+ * Property descriptions are left out so the type stays on one line in tool descriptions.
  */
 const readOutputSchema = Type.Union([
 	Type.String(),
@@ -100,7 +107,7 @@ export interface ReadToolOptions {
 	operations?: ReadOperations;
 }
 
-/** The image block and its note, or the text for text files and images that could not be processed. */
+/** The image block and its note, or the note for images that could not be processed. */
 function toReadOutput(content: (TextContent | ImageContent)[]): ReadToolOutput {
 	const text = content.find((block) => block.type === "text")?.text ?? "";
 	const image = content.find((block) => block.type === "image");
@@ -111,6 +118,8 @@ function toReadOutput(content: (TextContent | ImageContent)[]): ReadToolOutput {
 interface SelectedLines {
 	totalFileLines: number;
 	truncation: TruncationResult;
+	/** The selected lines for scripts: whole lines up to STRUCTURED_OUTPUT_MAX_BYTES, with no line limit. */
+	scriptText: string;
 	/** Bytes of the first selected line, for the notice when it alone exceeds the byte limit. */
 	firstLineBytes: number;
 }
@@ -126,18 +135,25 @@ function isStreamableRange(offset: number | undefined, limit: number | undefined
 	);
 }
 
+const SCRIPT_TRUNCATION = { maxLines: Number.MAX_SAFE_INTEGER, maxBytes: STRUCTURED_OUTPUT_MAX_BYTES };
+
 /** Select lines from a whole file in memory: for operations without createReadStream and unusual ranges. */
 function selectLinesFromBuffer(buffer: Buffer, startLine: number, limit: number | undefined): SelectedLines {
 	const allLines = buffer.toString("utf-8").split("\n");
 	const endLine = limit === undefined ? undefined : Math.min(startLine + limit, allLines.length);
-	const truncation = truncateHead(allLines.slice(startLine, endLine).join("\n"));
+	const selected = allLines.slice(startLine, endLine).join("\n");
+	const truncation = truncateHead(selected);
+	const scriptText = truncateHead(selected, SCRIPT_TRUNCATION).content;
 	const firstLineBytes = truncation.firstLineExceedsLimit ? Buffer.byteLength(allLines[startLine], "utf-8") : 0;
-	return { totalFileLines: allLines.length, truncation, firstLineBytes };
+	return { totalFileLines: allLines.length, truncation, scriptText, firstLineBytes };
 }
 
+const STORED_BATCH_LINES = 1024;
+
 /**
- * Select lines from a file read in chunks. Only lines truncateHead can show are stored; the rest are
- * counted, so memory does not grow with the file. Stops reading when the signal aborts.
+ * Select lines from a file read in chunks. Only lines the script text can hold are stored, which covers
+ * the model's smaller caps; the rest are counted, so memory does not grow with the file. Stops reading
+ * when the signal aborts.
  */
 async function selectLinesFromStream(
 	chunks: AsyncIterable<Uint8Array>,
@@ -148,8 +164,29 @@ async function selectLinesFromStream(
 	const endLine = limit === undefined ? Number.POSITIVE_INFINITY : startLine + limit;
 	// Non-fatal UTF-8 that keeps a byte order mark decodes like Buffer.toString("utf-8").
 	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-	const storedLines: string[] = [];
+	// Stored lines, joined into one string per STORED_BATCH_LINES lines (#11699). The 1MB script text can
+	// hold about a million empty lines, and a string per line costs far more than its text: kept one per
+	// line, they more than doubled the heap a read of 4 million empty lines needs. 1024 lines per batch
+	// make at most about a thousand batches, and the array of the batch being filled stays small.
+	const storedBatches: string[] = [];
+	let batch: string[] = [];
+	let storedLineCount = 0;
+	// Size of the stored lines joined by "\n", in UTF-8 bytes and in UTF-16 code units (string length).
 	let storedBytes = 0;
+	let storedLength = 0;
+	// End of the lines the model's truncateHead gets, once storing is past the model's caps: the lines
+	// storing kept before scripts got more, so the model output does not change and truncateHead splits
+	// about 2000 lines, not a million.
+	let modelEnd: number | undefined;
+	// End of the script text, which matches truncateHead(stored, SCRIPT_TRUNCATION).content without
+	// splitting the stored text into lines. truncateHead keeps whole lines while their size, with a "\n"
+	// before each but the first, fits the cap, and stops at the first that does not; storedBytes is that
+	// running size, so scriptEnd stops at the same line. Cases that follow:
+	// - Stored text within the cap: truncateHead returns it unchanged, and every line fits.
+	// - A first line over the cap: truncateHead returns "", and scriptEnd stays 0.
+	// - A trailing empty line truncateHead drops from text over the cap: it costs the byte past the cap,
+	//   so it is left out here too.
+	let scriptEnd = 0;
 	let storedPastCaps = false;
 	let line = 0;
 	let selectedLines = 0;
@@ -165,20 +202,32 @@ async function selectLinesFromStream(
 		lineHasText = true;
 		if (!pieces) return;
 		const piece = text.slice(start, end);
-		// A line over the byte cap is never shown, and a first line over it is only measured: never store
+		// A line over the script cap is never shown, and a first line over it is only measured: never store
 		// all of a 1 GB line.
-		if (lineBytes <= DEFAULT_MAX_BYTES) pieces.push(piece);
+		if (lineBytes <= STRUCTURED_OUTPUT_MAX_BYTES) pieces.push(piece);
 		lineBytes += Buffer.byteLength(piece, "utf-8");
 	};
 	const finishLine = () => {
 		if (pieces) {
 			if (selectedLines === 0) firstLineBytes = lineBytes;
-			// Storing continues one line past the caps: truncateHead ignores a trailing empty line, so the
-			// line after the cap must be there for it to decide truncation as for the full text.
-			if (storedLines.length > DEFAULT_MAX_LINES || storedBytes > DEFAULT_MAX_BYTES) storedPastCaps = true;
+			// Storing stops after the first line past the script cap: scriptEnd needs no later line, and the
+			// model's caps are smaller.
+			if (storedBytes > STRUCTURED_OUTPUT_MAX_BYTES) storedPastCaps = true;
+			// The model's lines end with the first line past its caps: truncateHead ignores a trailing empty
+			// line, so the line after the cap must be there for it to decide truncation as for the full text.
+			const pastModelCaps = storedLineCount > DEFAULT_MAX_LINES || storedBytes > DEFAULT_MAX_BYTES;
 			const text = pieces.join("");
-			storedBytes += Buffer.byteLength(text, "utf-8") + (storedLines.length > 0 ? 1 : 0);
-			storedLines.push(text);
+			const separator = storedLineCount > 0 ? 1 : 0;
+			storedBytes += Buffer.byteLength(text, "utf-8") + separator;
+			storedLength += text.length + separator;
+			if (pastModelCaps && modelEnd === undefined) modelEnd = storedLength;
+			if (storedBytes <= STRUCTURED_OUTPUT_MAX_BYTES) scriptEnd = storedLength;
+			batch.push(text);
+			storedLineCount++;
+			if (batch.length === STORED_BATCH_LINES) {
+				storedBatches.push(batch.join("\n"));
+				batch = [];
+			}
 		}
 		selectedLines++;
 		lastLineEmpty = !lineHasText;
@@ -217,13 +266,16 @@ async function selectLinesFromStream(
 	}
 	select(decoder.decode());
 	if (line >= startLine && line < endLine) finishLine();
+	if (batch.length > 0) storedBatches.push(batch.join("\n"));
+	const stored = storedBatches.join("\n");
 	const truncation: TruncationResult = {
-		...truncateHead(storedLines.join("\n")),
+		...truncateHead(modelEnd === undefined ? stored : stored.slice(0, modelEnd)),
 		// truncateHead's counts for the joined selected lines, which drop a trailing empty line.
 		totalLines: selectedBytes === 0 ? 0 : selectedLines - (lastLineEmpty ? 1 : 0),
 		totalBytes: selectedBytes,
 	};
-	return { totalFileLines: line + 1, truncation, firstLineBytes };
+	const scriptText = stored.slice(0, scriptEnd);
+	return { totalFileLines: line + 1, truncation, scriptText, firstLineBytes };
 }
 
 export function createReadToolDefinition(
@@ -249,110 +301,115 @@ export function createReadToolDefinition(
 			_onUpdate?,
 			ctx?: ExtensionContext,
 		) {
-			return new Promise<{ content: (TextContent | ImageContent)[]; details: ReadToolDetails | undefined }>(
-				(resolve, reject) => {
-					if (signal?.aborted) {
-						reject(new Error("Operation aborted"));
-						return;
-					}
-					let aborted = false;
-					const onAbort = () => {
-						aborted = true;
-						reject(new Error("Operation aborted"));
-					};
-					signal?.addEventListener("abort", onAbort, { once: true });
+			return new Promise<{
+				content: (TextContent | ImageContent)[];
+				details: ReadToolDetails | undefined;
+				structuredContent: ReadToolOutput;
+			}>((resolve, reject) => {
+				if (signal?.aborted) {
+					reject(new Error("Operation aborted"));
+					return;
+				}
+				let aborted = false;
+				const onAbort = () => {
+					aborted = true;
+					reject(new Error("Operation aborted"));
+				};
+				signal?.addEventListener("abort", onAbort, { once: true });
 
-					(async () => {
-						try {
-							const absolutePath = await resolveReadPathAsync(path, ctx?.cwd || cwd);
-							if (aborted) return;
-							// Check if file exists and is readable.
-							await ops.access(absolutePath);
-							if (aborted) return;
-							const mimeType = ops.detectImageMimeType ? await ops.detectImageMimeType(absolutePath) : undefined;
-							let content: (TextContent | ImageContent)[];
-							let details: ReadToolDetails | undefined;
-							if (mimeType) {
-								// Read image as binary.
-								const buffer = await ops.readFile(absolutePath);
-								const processed = await processImage(buffer, mimeType, {
-									autoResizeImages,
-									resizeOptions: ctx?.model?.inputLimits?.images?.resize ?? fallbackResizeOptions,
-								});
-								if (!processed.ok) {
-									const textNote = `Read image file [${mimeType}]\n${processed.message}`;
-									content = [{ type: "text", text: textNote }];
-								} else {
-									let textNote = `Read image file [${processed.mimeType}]`;
-									if (processed.hints.length > 0) textNote += `\n${processed.hints.join("\n")}`;
-									content = [
-										{ type: "text", text: textNote },
-										{ type: "image", data: processed.data, mimeType: processed.mimeType },
-									];
-									if (ctx?.model && !ctx.model.input.includes("image")) {
-										details = { imageUnsupportedByModel: ctx.model.id };
-									}
-								}
+				(async () => {
+					try {
+						const absolutePath = await resolveReadPathAsync(path, ctx?.cwd || cwd);
+						if (aborted) return;
+						// Check if file exists and is readable.
+						await ops.access(absolutePath);
+						if (aborted) return;
+						const mimeType = ops.detectImageMimeType ? await ops.detectImageMimeType(absolutePath) : undefined;
+						let content: (TextContent | ImageContent)[];
+						let details: ReadToolDetails | undefined;
+						let structuredContent: ReadToolOutput;
+						if (mimeType) {
+							// Read image as binary.
+							const buffer = await ops.readFile(absolutePath);
+							const processed = await processImage(buffer, mimeType, {
+								autoResizeImages,
+								resizeOptions: ctx?.model?.inputLimits?.images?.resize ?? fallbackResizeOptions,
+							});
+							if (!processed.ok) {
+								const textNote = `Read image file [${mimeType}]\n${processed.message}`;
+								content = [{ type: "text", text: textNote }];
 							} else {
-								// Read text content. Convert offset from 1-indexed input to 0-indexed line access.
-								const startLine = offset ? Math.max(0, offset - 1) : 0;
-								const startLineDisplay = startLine + 1;
-								const { totalFileLines, truncation, firstLineBytes } =
-									ops.createReadStream && isStreamableRange(offset, limit)
-										? await selectLinesFromStream(
-												ops.createReadStream(absolutePath, { signal }),
-												startLine,
-												limit,
-												signal,
-											)
-										: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, limit);
-								if (aborted) return;
-								// Check if offset is out of bounds.
-								if (startLine >= totalFileLines) {
-									throw new Error(`Offset ${offset} is beyond end of file (${totalFileLines} lines total)`);
+								let textNote = `Read image file [${processed.mimeType}]`;
+								if (processed.hints.length > 0) textNote += `\n${processed.hints.join("\n")}`;
+								content = [
+									{ type: "text", text: textNote },
+									{ type: "image", data: processed.data, mimeType: processed.mimeType },
+								];
+								if (ctx?.model && !ctx.model.input.includes("image")) {
+									details = { imageUnsupportedByModel: ctx.model.id };
 								}
-								// A user-specified limit is honored before truncation.
-								const userLimitedLines =
-									limit === undefined ? undefined : Math.min(startLine + limit, totalFileLines) - startLine;
-								let outputText: string;
-								if (truncation.firstLineExceedsLimit) {
-									// First line alone exceeds the byte limit. Point the model at a bash fallback.
-									const firstLineSize = formatSize(firstLineBytes);
-									outputText = `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_MAX_BYTES}]`;
-									details = { truncation };
-								} else if (truncation.truncated) {
-									// Truncation occurred. Build an actionable continuation notice.
-									const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
-									const nextOffset = endLineDisplay + 1;
-									outputText = truncation.content;
-									if (truncation.truncatedBy === "lines") {
-										outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`;
-									} else {
-										outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
-									}
-									details = { truncation };
-								} else if (userLimitedLines !== undefined && startLine + userLimitedLines < totalFileLines) {
-									// User-specified limit stopped early, but the file still has more content.
-									const remaining = totalFileLines - (startLine + userLimitedLines);
-									const nextOffset = startLine + userLimitedLines + 1;
-									outputText = `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
-								} else {
-									// No truncation and no remaining user-limited content.
-									outputText = truncation.content;
-								}
-								content = [{ type: "text", text: outputText }];
 							}
-
+							structuredContent = toReadOutput(content);
+						} else {
+							// Read text content. Convert offset from 1-indexed input to 0-indexed line access.
+							const startLine = offset ? Math.max(0, offset - 1) : 0;
+							const startLineDisplay = startLine + 1;
+							const { totalFileLines, truncation, scriptText, firstLineBytes } =
+								ops.createReadStream && isStreamableRange(offset, limit)
+									? await selectLinesFromStream(
+											ops.createReadStream(absolutePath, { signal }),
+											startLine,
+											limit,
+											signal,
+										)
+									: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, limit);
 							if (aborted) return;
-							signal?.removeEventListener("abort", onAbort);
-							resolve({ content, details });
-						} catch (error: any) {
-							signal?.removeEventListener("abort", onAbort);
-							if (!aborted) reject(error);
+							// Check if offset is out of bounds.
+							if (startLine >= totalFileLines) {
+								throw new Error(`Offset ${offset} is beyond end of file (${totalFileLines} lines total)`);
+							}
+							// A user-specified limit is honored before truncation.
+							const userLimitedLines =
+								limit === undefined ? undefined : Math.min(startLine + limit, totalFileLines) - startLine;
+							let outputText: string;
+							if (truncation.firstLineExceedsLimit) {
+								// First line alone exceeds the byte limit. Point the model at a bash fallback.
+								const firstLineSize = formatSize(firstLineBytes);
+								outputText = `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_MAX_BYTES}]`;
+								details = { truncation };
+							} else if (truncation.truncated) {
+								// Truncation occurred. Build an actionable continuation notice.
+								const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
+								const nextOffset = endLineDisplay + 1;
+								outputText = truncation.content;
+								if (truncation.truncatedBy === "lines") {
+									outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`;
+								} else {
+									outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
+								}
+								details = { truncation };
+							} else if (userLimitedLines !== undefined && startLine + userLimitedLines < totalFileLines) {
+								// User-specified limit stopped early, but the file still has more content.
+								const remaining = totalFileLines - (startLine + userLimitedLines);
+								const nextOffset = startLine + userLimitedLines + 1;
+								outputText = `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
+							} else {
+								// No truncation and no remaining user-limited content.
+								outputText = truncation.content;
+							}
+							content = [{ type: "text", text: outputText }];
+							structuredContent = scriptText;
 						}
-					})();
-				},
-			).then((result) => ({ ...result, structuredContent: toReadOutput(result.content) }));
+
+						if (aborted) return;
+						signal?.removeEventListener("abort", onAbort);
+						resolve({ content, details, structuredContent });
+					} catch (error: any) {
+						signal?.removeEventListener("abort", onAbort);
+						if (!aborted) reject(error);
+					}
+				})();
+			});
 		},
 		...readRenderers,
 	};

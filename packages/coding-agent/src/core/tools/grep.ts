@@ -12,6 +12,7 @@ import {
 	DEFAULT_MAX_BYTES,
 	formatSize,
 	GREP_MAX_LINE_LENGTH,
+	STRUCTURED_OUTPUT_MAX_BYTES,
 	type TruncationResult,
 	truncateHead,
 	truncateLine,
@@ -42,6 +43,24 @@ export const grepToolSystemPromptContribution = {
 } as const;
 
 export type GrepToolInput = Static<typeof grepSchema>;
+
+/**
+ * Result for programmatic callers such as codemode scripts (#11699). Unlike the model-facing text,
+ * lines keep their full text and are limited only by STRUCTURED_OUTPUT_MAX_BYTES.
+ */
+const grepOutputSchema = Type.Object({
+	matches: Type.Array(
+		Type.Object({
+			path: Type.String(),
+			line: Type.Number(),
+			text: Type.String(),
+			context: Type.Boolean({ description: "True for a context line around a match" }),
+		}),
+	),
+	truncated: Type.Boolean({ description: "True when the match limit or size cap left lines out" }),
+});
+
+export type GrepToolOutput = Static<typeof grepOutputSchema>;
 const DEFAULT_LIMIT = 100;
 
 export interface GrepToolDetails {
@@ -90,6 +109,7 @@ export function createGrepToolDefinition(
 		description: `Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to ${DEFAULT_LIMIT} matches or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Long lines are truncated to ${GREP_MAX_LINE_LENGTH} chars.`,
 		promptSnippet: grepToolSystemPromptContribution.snippet,
 		parameters: grepSchema,
+		outputSchema: grepOutputSchema,
 		async execute(
 			_toolCallId,
 			{
@@ -184,6 +204,10 @@ export function createGrepToolDefinition(
 						let aborted = false;
 						let killedDueToLimit = false;
 						const outputLines: string[] = [];
+						// Full lines for scripts, separate from the truncated model output (#11699).
+						const structuredMatches: GrepToolOutput["matches"] = [];
+						let structuredBytes = 0;
+						let structuredCapped = false;
 
 						const cleanup = () => {
 							rl.close();
@@ -222,6 +246,21 @@ export function createGrepToolDefinition(
 							const relativePath = formatPath(filePath);
 							// Strip only the line terminator: a lone CR inside a line is content, as in the read tool.
 							const sanitized = lineText.replace(/\r?\n?$/, "");
+							if (!structuredCapped) {
+								const entryBytes =
+									Buffer.byteLength(relativePath, "utf-8") + Buffer.byteLength(sanitized, "utf-8");
+								if (structuredBytes + entryBytes > STRUCTURED_OUTPUT_MAX_BYTES) {
+									structuredCapped = true;
+								} else {
+									structuredMatches.push({
+										path: relativePath,
+										line: lineNumber,
+										text: sanitized,
+										context: !isMatch,
+									});
+									structuredBytes += entryBytes;
+								}
+							}
 							// Truncate long lines so grep output stays compact.
 							const { text: truncatedText, wasTruncated } = truncateLine(sanitized);
 							if (wasTruncated) linesTruncated = true;
@@ -284,7 +323,11 @@ export function createGrepToolDefinition(
 							}
 							if (matchCount === 0) {
 								settle(() =>
-									resolve({ content: [{ type: "text", text: "No matches found" }], details: undefined }),
+									resolve({
+										content: [{ type: "text", text: "No matches found" }],
+										details: undefined,
+										structuredContent: { matches: [], truncated: false },
+									}),
 								);
 								return;
 							}
@@ -319,6 +362,10 @@ export function createGrepToolDefinition(
 								resolve({
 									content: [{ type: "text", text: output }],
 									details: Object.keys(details).length > 0 ? details : undefined,
+									structuredContent: {
+										matches: structuredMatches,
+										truncated: structuredCapped || matchLimitReached,
+									},
 								}),
 							);
 						});

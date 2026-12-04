@@ -10,6 +10,8 @@
 
 export const DEFAULT_MAX_LINES = 2000;
 export const DEFAULT_MAX_BYTES = 50 * 1024; // 50KB
+/** Output limit of `structuredContent`, which programmatic callers such as codemode scripts receive (#11699). */
+export const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024; // 1MB
 export const GREP_MAX_LINE_LENGTH = 500; // Max chars per grep match line
 
 export interface TruncationResult {
@@ -282,6 +284,19 @@ export function truncateLine(
 		return { text: line, wasTruncated: false };
 	}
 	return { text: `${sliceHead(line, maxChars)}... [truncated]`, wasTruncated: true };
+}
+
+/**
+ * Keeps the leading items whose combined UTF-8 size fits STRUCTURED_OUTPUT_MAX_BYTES, for `structuredContent`
+ * (#11699). `capped` is true when items were left out.
+ */
+export function capStructuredItems(items: string[]): { items: string[]; capped: boolean } {
+	let bytes = 0;
+	for (let i = 0; i < items.length; i++) {
+		bytes += Buffer.byteLength(items[i], "utf-8");
+		if (bytes > STRUCTURED_OUTPUT_MAX_BYTES) return { items: items.slice(0, i), capped: true };
+	}
+	return { items, capped: false };
 }
 
 /** Returns at most the first `maxUnits` UTF-16 code units of `text`, without splitting a surrogate pair. */
